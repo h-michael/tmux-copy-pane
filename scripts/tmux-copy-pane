@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -e
+
+usage() {
+    echo "Usage: tmux-copy-pane [-p target] [-n lines] [-t lines] [-b lines] [-h]"
+    echo ""
+    echo "Copy tmux pane output to system clipboard."
+    echo ""
+    echo "Options:"
+    echo "  -p TARGET   Target pane (default: current pane)"
+    echo "  -n LINES    Include N lines of scrollback (lines above the visible area)"
+    echo "  -t LINES    Copy only the top N lines of the visible area"
+    echo "  -b LINES    Copy only the bottom N lines of the visible area"
+    echo "  -h          Show this help"
+    echo ""
+    echo "By default, copies the entire visible area of the pane."
+    echo ""
+    echo "Examples:"
+    echo "  tmux-copy-pane              Copy the visible area"
+    echo "  tmux-copy-pane -n 500       Copy the visible area + 500 lines of history above it"
+    echo "  tmux-copy-pane -t 10        Copy the top 10 lines of the visible area"
+    echo "  tmux-copy-pane -b 20        Copy the bottom 20 lines of the visible area"
+    echo "  tmux-copy-pane -p %3        Copy from pane %3 instead of the current pane"
+}
+
+copy_via_osc52() {
+    local data
+    data=$(printf '%s' "$1" | base64 | tr -d '\n')
+    printf '\033]52;c;%s\a' "$data" > "$(tmux display-message -p '#{pane_tty}')"
+}
+
+detect_clipboard() {
+    if command -v wl-copy >/dev/null 2>&1; then
+        echo "wl-copy"
+    elif command -v pbcopy >/dev/null 2>&1; then
+        echo "pbcopy"
+    elif command -v xclip >/dev/null 2>&1; then
+        echo "xclip -selection clipboard"
+    elif command -v xsel >/dev/null 2>&1; then
+        echo "xsel --clipboard --input"
+    elif command -v clip.exe >/dev/null 2>&1; then
+        echo "clip.exe"
+    elif [ -c /dev/clipboard ]; then
+        echo "tee /dev/clipboard"
+    else
+        echo "osc52"
+    fi
+}
+
+pane_height() {
+    local target_opt=""
+    if [ -n "$1" ]; then
+        target_opt="-t $1"
+    fi
+    eval "tmux display-message $target_opt -p '#{pane_height}'"
+}
+
+target=""
+scrollback=""
+top=""
+bottom=""
+
+while getopts "p:n:t:b:h" opt; do
+    case "$opt" in
+        p) target="$OPTARG" ;;
+        n) scrollback="$OPTARG" ;;
+        t) top="$OPTARG" ;;
+        b) bottom="$OPTARG" ;;
+        h) usage; exit 0 ;;
+        *) usage >&2; exit 1 ;;
+    esac
+done
+
+if ! command -v tmux >/dev/null 2>&1; then
+    echo "Error: tmux is not installed" >&2
+    exit 1
+fi
+
+if [ -z "$TMUX" ]; then
+    echo "Error: not inside a tmux session" >&2
+    exit 1
+fi
+
+if [ -n "$scrollback" ] && { [ -n "$top" ] || [ -n "$bottom" ]; }; then
+    echo "Error: -n cannot be combined with -t or -b" >&2
+    exit 1
+fi
+
+if [ -n "$top" ] && [ -n "$bottom" ]; then
+    echo "Error: -t and -b cannot be combined" >&2
+    exit 1
+fi
+
+clip_cmd=$(detect_clipboard)
+
+capture_args="-p"
+if [ -n "$target" ]; then
+    capture_args="$capture_args -t $target"
+fi
+
+if [ -n "$scrollback" ]; then
+    capture_args="$capture_args -S -${scrollback}"
+elif [ -n "$bottom" ]; then
+    height=$(pane_height "$target")
+    capture_args="$capture_args -S $((height - bottom))"
+elif [ -n "$top" ]; then
+    capture_args="$capture_args -E $((top - 1))"
+fi
+
+if [ "$clip_cmd" = "osc52" ]; then
+    content=$(eval "tmux capture-pane $capture_args")
+    copy_via_osc52 "$content"
+else
+    eval "tmux capture-pane $capture_args | $clip_cmd"
+fi
